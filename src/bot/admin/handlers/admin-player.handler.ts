@@ -3,7 +3,7 @@ import { ServicesContext } from '../../../app/services.context';
 import { Player } from '../../../domain/players/player.types';
 import { AdminCallbacks } from '../callbacks/admin-callbacks';
 import { createKnownPlayersKeyboard, createNewPlayersKeyboard, createPlayerBrowseKeyboard, createPlayerKeyboard, createPlayerListKeyboard, createPlayersKeyboard } from '../keyboards/player.keyboard';
-import { renderPlayerCard } from '../ui/admin-formatters';
+import { renderPlayerCard, renderPlayerIdentity } from '../ui/admin-formatters';
 
 export class AdminPlayerHandler {
     constructor(private readonly services: ServicesContext) {}
@@ -89,5 +89,5 @@ export class AdminPlayerHandler {
 }
 
 export function renderNumbered(players: Player[]): string {
-    return players.length ? players.map((player, index) => `${index + 1}. ${player.displayName}`).join('\n') : '—';
+    return players.length ? players.map((player, index) => `${index + 1}. ${renderPlayerIdentity(player)}`).join('\n\n') : '—';
 }

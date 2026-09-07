@@ -44,7 +44,7 @@ export class TelegramPlayerImportService {
             return true;
         });
         const importCandidates = ready.map((candidate) => { const id = token(); return { token: id, importCandidateId: id, candidate }; });
-        const plan = await this.buildPlan(importCandidates, {}); const now = Date.now(); const id = token();
+        const plan = await this.buildPlan(importCandidates, {}, [], built.candidates); const now = Date.now(); const id = token();
         const summary = importReadiness(plan, possibleDuplicateCount, reviewCount);
         const session: TelegramPlayerImportSession = { id, clubId: this.clubId, requestedBy, connectionId: source.connectionId, importSourceId: source.id, candidates: built.candidates, importCandidates, reviewCandidates, decisions: {}, plan, existingCount, possibleDuplicateCount, reviewCount, skippedCount: built.botCount + built.deletedCount, partial: raw.partial, ...summary, state: summary.canCommit ? 'ready' : 'preview', createdAt: new Date(now).toISOString(), expiresAt: new Date(now + 15 * 60_000).toISOString() };
         logger.info('telegram_import.scan_completed', { clubId: this.clubId, connectionId: source.connectionId, chatId: source.telegramChatId, participantCount: built.receivedCount, candidateCount: built.candidates.length, partial: raw.partial });
@@ -71,7 +71,7 @@ export class TelegramPlayerImportService {
         if (session.state !== 'preview' && session.state !== 'reviewing') throw new Error('TELEGRAM_IMPORT_SESSION_STALE');
         const unresolved = session.reviewCandidates.filter((item) => !session.decisions[item.token]); const skipped = unresolved.length;
         const decisions = { ...session.decisions }; for (const item of unresolved) decisions[item.token] = { type: 'skip' };
-        const plan = await this.buildPlan(session.importCandidates, decisions, session.reviewCandidates);
+        const plan = await this.buildPlan(session.importCandidates, decisions, session.reviewCandidates, session.candidates);
         const summary = importReadiness(plan, 0, 0);
         const updated: TelegramPlayerImportSession = { ...session, decisions, plan, possibleDuplicateCount: 0, reviewCount: 0, skippedCount: session.skippedCount + skipped, ...summary, state: summary.canCommit ? 'ready' : 'reviewing' };
         this.sessions.set(id, updated);
@@ -117,7 +117,7 @@ export class TelegramPlayerImportService {
     cancel(id: string, clubId: string, requestedBy: number): void { const session = this.get(id, clubId, requestedBy); this.sessions.set(id, { ...session, state: 'cancelled' }); logger.info('telegram_import.cancelled', { clubId, importSessionId: id }); }
     private expire(): void { const now = Date.now(); for (const [id, session] of this.sessions) if (new Date(session.expiresAt).getTime() <= now && session.state !== 'completed') this.sessions.set(id, { ...session, state: 'expired' }); }
     private async rebuild(session: TelegramPlayerImportSession): Promise<TelegramPlayerImportSession> {
-        const plan = await this.buildPlan(session.importCandidates, session.decisions, session.reviewCandidates);
+        const plan = await this.buildPlan(session.importCandidates, session.decisions, session.reviewCandidates, session.candidates);
         const unresolved = session.reviewCandidates.filter((item) => !session.decisions[item.token]); const possibleDuplicateCount = unresolved.filter((item) => item.type === 'POSSIBLE_DUPLICATE').length; const reviewCount = unresolved.filter((item) => item.type === 'NEEDS_REVIEW').length;
         const summary = importReadiness(plan, possibleDuplicateCount, reviewCount); const state = summary.canCommit ? 'ready' : 'reviewing'; const rebuilt = { ...session, plan, possibleDuplicateCount, reviewCount, ...summary, state } as TelegramPlayerImportSession;
         logger.info('telegram_import.plan_rebuilt', { clubId: session.clubId, importSessionId: session.id, ...safePlanSummary(rebuilt) }); return rebuilt;
@@ -128,7 +128,7 @@ export class TelegramPlayerImportService {
         logger.error('telegram_import.decision_not_applied', { clubId: before.clubId, importSessionId: before.id, candidateToken: candidate.token, candidateId: candidate.importCandidateId, candidateType, decisionType: decision.type, blockerBefore, blockerAfter, blockedCountBefore: before.blockedCount, blockedCountAfter: after.blockedCount });
         throw new Error('TELEGRAM_IMPORT_DECISION_NOT_APPLIED');
     }
-    private async buildPlan(items: readonly TelegramImportCandidate[], decisions: Readonly<Record<string, TelegramImportDecision>>, reviewItems: readonly TelegramReviewSource[] = []): Promise<PlayerImportPlan> {
+    private async buildPlan(items: readonly TelegramImportCandidate[], decisions: Readonly<Record<string, TelegramImportDecision>>, reviewItems: readonly TelegramReviewSource[] = [], candidates: readonly TelegramPlayerCandidate[] = []): Promise<PlayerImportPlan> {
         // Keep one stable row for every original candidate for the whole session.
         // Decisions change row intent, never row identity or ordering.
         const planned = [...items, ...reviewItems];
@@ -136,7 +136,32 @@ export class TelegramPlayerImportService {
         const rowResolutions: Record<number, PlayerImportRowResolution> = {}; const skippedRows: number[] = []; const importCandidateIds: Record<number, string> = {};
         const reviewTokens = new Set(reviewItems.map((item) => item.token));
         planned.forEach((item, index) => { const row = index + 2; importCandidateIds[row] = item.importCandidateId; const decision = decisions[item.token]; if (decision?.type === 'merge_existing') rowResolutions[row] = { kind: 'existing', playerId: decision.existingPlayerId }; else if (decision?.type === 'create_new' || decision?.type === 'rename_and_create') rowResolutions[row] = { kind: 'create' }; else if (decision?.type === 'skip' || (reviewTokens.has(item.token) && !decision)) skippedRows.push(row); });
-        return this.imports.preview(csv, { rowResolutions, skippedRows, importCandidateIds });
+        const plan = await this.imports.preview(csv, { rowResolutions, skippedRows, importCandidateIds });
+        for (const operation of plan.operations) {
+            const candidate = planned.find((item) => item.importCandidateId === operation.importCandidateId)?.candidate;
+            if (!candidate) continue;
+            const identityChanged = Boolean(candidate.phone && candidate.phone !== operation.player.phone)
+                || Boolean(candidate.telegramDisplayName && candidate.telegramDisplayName !== operation.player.telegramName);
+            if (identityChanged && operation.kind === 'unchanged') {
+                operation.kind = 'update';
+                operation.changes.push('telegramIdentity');
+                operation.player.updatedAt = new Date().toISOString();
+            }
+            if (candidate.phone) operation.player.phone = candidate.phone;
+            if (candidate.telegramDisplayName) operation.player.telegramName = candidate.telegramDisplayName;
+        }
+        // Already linked users skip name import, but can receive newly available contact data.
+        for (const player of await this.players.list()) {
+            const candidate = candidates.find((item) => item.telegramUserId === player.telegramUserId);
+            if (!candidate || plan.operations.some((item) => item.player.id === player.id)) continue;
+            const phone = candidate.phone || player.phone;
+            const username = candidate.telegramUsername || player.username;
+            if (phone === player.phone && username === player.username) continue;
+            plan.operations.push({ kind: 'update', rowNumber: 0, player: { ...player, phone, username, updatedAt: new Date().toISOString() }, changes: ['telegramIdentity'] });
+        }
+        plan.updateCount = plan.operations.filter((item) => item.kind === 'update').length;
+        plan.unchangedCount = plan.operations.filter((item) => item.kind === 'unchanged').length;
+        return plan;
     }
 }
 

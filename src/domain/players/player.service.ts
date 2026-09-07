@@ -89,14 +89,15 @@ export class PlayerService {
         return this.serialize(async () => {
             const players = await this.repositories.players.list();
             const key = normalized.toLocaleLowerCase();
-            const existing = players.find((player) => [
+            const matches = players.filter((player) => [
                 player.displayName,
                 player.telegramName,
                 player.username,
                 ...player.aliases,
             ].some((value) => value?.trim().toLocaleLowerCase() === key));
 
-            if (existing) return existing;
+            if (matches.length > 1) throw new Error('AMBIGUOUS_PLAYER_NAME');
+            if (matches.length === 1) return matches[0];
 
             const now = nowIso();
             const player = await this.repositories.players.save({
@@ -508,6 +509,7 @@ export class PlayerService {
             target.telegramUserId ??= source.telegramUserId;
             target.telegramName ??= source.telegramName;
             target.username ??= source.username;
+            target.phone ??= source.phone;
             target.isConfirmed = target.isConfirmed || source.isConfirmed;
             target.updatedAt = nowIso();
             source.isActive = false;

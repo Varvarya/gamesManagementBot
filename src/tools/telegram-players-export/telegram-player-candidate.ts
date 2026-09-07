@@ -18,6 +18,7 @@ export type TelegramContact = {
 
 export type TelegramPlayerCandidate = {
     telegramUserId: number;
+    phone?: string;
     telegramFirstName?: string;
     telegramLastName?: string;
     telegramUsername?: string;
@@ -57,11 +58,13 @@ export class TelegramPlayerCandidateBuilder {
             const telegramDisplayName = displayName(participant.firstName, participant.lastName);
             const contactDisplayName = contact ? displayName(contact.firstName, contact.lastName) : '';
             const suggestedDisplayName = contactDisplayName || telegramDisplayName;
+            const phone = contact?.phone?.trim() || participant.phone?.trim();
             const aliases = telegramDisplayName && normalize(telegramDisplayName) !== normalize(suggestedDisplayName)
                 ? [telegramDisplayName]
                 : [];
             return {
                 telegramUserId: participant.telegramUserId,
+                ...(phone ? { phone } : {}),
                 telegramFirstName: participant.firstName,
                 telegramLastName: participant.lastName,
                 telegramUsername: participant.username?.replace(/^@/, '') || undefined,

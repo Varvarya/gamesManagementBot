@@ -8,6 +8,8 @@ export type Player = {
     displayName: string;
     telegramName?: string;
     username?: string;
+    /** Available through the existing MTProto import; admin identification only. */
+    phone?: string;
 
     aliases: string[];
     isConfirmed: boolean;

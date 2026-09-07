@@ -250,16 +250,42 @@ export function renderTemplateCard(
         .join('\n');
 }
 
+/** Private admin identity display. Never use in public participant lists. */
+export function renderPlayerIdentity(player: Player): string {
+    const clean = (value?: string) => value?.trim().replace(/\s+/g, ' ') || undefined;
+    const name = clean(player.displayName) || clean(player.telegramName) || 'Гравець';
+    const telegramName = clean(player.telegramName);
+    const username = clean(player.username)?.replace(/^@+/, '') || undefined;
+    const phone = formatAdminPhone(player.phone);
+    return [
+        `👤 ${name}`,
+        ...(telegramName && telegramName !== name ? [`Telegram: ${telegramName}`] : []),
+        ...(phone ? [`📱 ${phone}`] : []),
+        ...(username ? [`Telegram: @${username}`] : []),
+        ...(player.telegramUserId !== undefined ? [`Telegram ID: ${player.telegramUserId}`] : []),
+    ].join('\n');
+}
+
+function formatAdminPhone(value?: string): string | undefined {
+    const digits = value?.replace(/\D/g, '');
+    if (!digits) return undefined;
+    if (/^380\d{9}$/.test(digits)) return `+380 ${digits.slice(3, 5)} ${digits.slice(5, 8)} ${digits.slice(8, 10)} ${digits.slice(10)}`;
+    return `+${digits}`;
+}
+
+export function renderPlayerNamePrompt(player: Player): string {
+    return `Введіть імʼя гравця:\n\n${renderPlayerIdentity(player)}`;
+}
+
 export function renderPlayerCard(
     player: Player,
     options: { currentTrainings?: Training[]; registrationHistory?: Training[] } = {},
 ): string {
     return [
-        `👤 ${player.displayName}`,
+        renderPlayerIdentity(player),
         '',
         `Статус: ${player.isConfirmed ? '✅ Підтверджено' : '⚠️ Не підтверджено'}`,
         `Активність: ${player.isActive ? '🟢 Активна' : '⛔ Неактивна'}`,
-        `Telegram: ${player.username ? `@${player.username}` : player.telegramName ?? '—'}`,
         '',
         'Aliases:',
         ...(player.aliases.length ? player.aliases.map((alias) => `- ${alias}`) : ['—']),

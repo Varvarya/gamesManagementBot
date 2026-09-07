@@ -39,6 +39,15 @@ export class PlayerImportService {
             if (skippedRows.has(row.rowNumber)) continue;
             if (blockedRows.has(row.rowNumber)) continue;
             const resolution = options.rowResolutions?.[row.rowNumber];
+            if (resolution && row.telegramUserId !== undefined) {
+                const owners = existing.filter((player) => player.telegramUserId === row.telegramUserId);
+                const selected = resolution.kind === 'existing' ? existing.find((player) => player.id === resolution.playerId) : undefined;
+                if (owners.some((player) => player.id !== selected?.id)
+                    || (selected?.telegramUserId !== undefined && selected.telegramUserId !== row.telegramUserId)) {
+                    conflicts.push(withCandidateIds({ type: 'ambiguous_exact_match', rows: [row.rowNumber], message: `Рядок ${row.rowNumber}: Telegram ID вже має іншу привʼязку` }, options.importCandidateIds));
+                    continue;
+                }
+            }
             if (resolution?.kind === 'create') { operations.push(withOperationCandidateId({ kind: 'create', rowNumber: row.rowNumber, player: createPlayer(row), changes: ['new'] }, options.importCandidateIds)); continue; }
             if (resolution?.kind === 'existing') {
                 const selected = existing.find((player) => player.id === resolution.playerId);
@@ -47,7 +56,7 @@ export class PlayerImportService {
             }
             const match = matchPlayer(row, existing);
             if (match.kind === 'ambiguous') {
-                conflicts.push(withCandidateIds({ type: 'ambiguous_exact_match', rows: [row.rowNumber], candidatePlayerIds: match.players.map((player) => player.id), message: `Рядок ${row.rowNumber}: знайдено кілька гравців із таким імʼям` }, options.importCandidateIds));
+                conflicts.push(withCandidateIds({ type: 'ambiguous_exact_match', rows: [row.rowNumber], candidatePlayerIds: match.players.map((player) => player.id), message: `Рядок ${row.rowNumber}: збіг імені або неоднозначна Telegram-привʼязка потребує явного вибору` }, options.importCandidateIds));
                 continue;
             }
             if (match.kind === 'none') {
@@ -135,8 +144,8 @@ function matchPlayer(row: PlayerCsvRow, players: Player[]): { kind: 'none' } | {
     }
     const key = normalizePlayerValue(row.displayName);
     const matches = players.filter((player) => [player.displayName, ...player.aliases].some((value) => normalizePlayerValue(value) === key));
-    if (matches.length === 1) return { kind: 'one', player: matches[0] };
-    if (matches.length > 1) return { kind: 'ambiguous', players: matches };
+    // Names and aliases are search hints, never sufficient identity evidence.
+    if (matches.length) return { kind: 'ambiguous', players: matches };
     return { kind: 'none' };
 }
 

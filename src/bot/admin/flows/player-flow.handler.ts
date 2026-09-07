@@ -4,7 +4,7 @@ import { TrainingPublisherService } from '../../../domain/trainings/training-pub
 import { AdminCallbacks } from '../callbacks/admin-callbacks';
 import { createFlowCancelKeyboard, createFlowNavigationKeyboard } from '../keyboards/flow.keyboard';
 import { createDuplicateKeyboard, createMergePreviewKeyboard, createPlayerDeleteConfirmationKeyboard, createPlayerKeyboard, createPlayerListKeyboard, createPlayerPreviewKeyboard, createPlayerTrainingKeyboard, createRenameDuplicateKeyboard } from '../keyboards/player.keyboard';
-import { renderPlayerCard } from '../ui/admin-formatters';
+import { renderPlayerCard, renderPlayerIdentity, renderPlayerNamePrompt } from '../ui/admin-formatters';
 import { AdminFlowState } from './admin-flow.types';
 import { renderNumbered } from '../handlers/admin-player.handler';
 import { validateReservedPlaces } from '../../../domain/trainings/reserved-places';
@@ -291,13 +291,7 @@ export class PlayerFlowHandler {
 
         await this.services.adminUi.show(
             ctx,
-            [
-                '✏️ Зміна імені',
-                '',
-                `Зараз: ${player.displayName}`,
-                '',
-                'Надішліть правильне імʼя',
-            ].join('\n'),
+            renderPlayerNamePrompt(player),
             createFlowNavigationKeyboard(`${AdminCallbacks.PlayerPrefix}${player.id}`, AdminCallbacks.Players),
         );
     }
@@ -475,6 +469,7 @@ export class PlayerFlowHandler {
         const ids = data.playerResultIds ?? [];
         if (!Number.isInteger(index) || index < 0 || index >= ids.length) {
             const players = (await Promise.all(ids.map((id) => this.services.repositories.players.findById(id)))).filter((player): player is NonNullable<typeof player> => Boolean(player));
+            this.services.adminFlow.setData(adminId, { playerResultIds: players.map((player) => player.id) });
             await this.services.adminUi.replaceWithError(ctx, ['Надішліть номер зі списку.', '', renderNumbered(players)].join('\n'), createPlayerListKeyboard([], data.returnCallback));
             return;
         }
@@ -491,7 +486,7 @@ export class PlayerFlowHandler {
         }
         if (data.playerSelectionAction === 'edit') {
             this.services.adminFlow.transition(adminId, 'waiting_player_name', { playerId: player.id });
-            await this.services.adminUi.show(ctx, `✏️ Зміна імені\n\nЗараз: ${player.displayName}\n\nНадішліть правильне імʼя.`, createFlowCancelKeyboard(data.returnCallback ?? AdminCallbacks.UnconfirmedPlayers));
+            await this.services.adminUi.show(ctx, renderPlayerNamePrompt(player), createFlowCancelKeyboard(data.returnCallback ?? AdminCallbacks.UnconfirmedPlayers));
             return;
         }
         if (data.playerSelectionAction === 'merge_source') {
@@ -499,14 +494,14 @@ export class PlayerFlowHandler {
                 sourcePlayerId: player.id,
                 playerSelectionAction: 'merge_target',
             });
-            await this.services.adminUi.show(ctx, ['🔗 Обʼєднання гравців', '', `Джерело: ${player.displayName}`, 'Надішліть імʼя гравця, якого потрібно залишити.'].join('\n'), createFlowNavigationKeyboard(`${AdminCallbacks.PlayerPrefix}${player.id}`, AdminCallbacks.UnconfirmedPlayers));
+            await this.services.adminUi.show(ctx, ['🔗 Обʼєднання гравців', '', `Джерело:\n${renderPlayerIdentity(player)}`, 'Надішліть імʼя гравця, якого потрібно залишити.'].join('\n'), createFlowNavigationKeyboard(`${AdminCallbacks.PlayerPrefix}${player.id}`, AdminCallbacks.UnconfirmedPlayers));
             return;
         }
         if (data.playerSelectionAction === 'merge_target') {
             const source = data.sourcePlayerId ? await this.services.repositories.players.findById(data.sourcePlayerId) : undefined;
             if (!source) { await this.services.adminUi.replaceWithError(ctx, 'Початкового гравця не знайдено.', createFlowCancelKeyboard(AdminCallbacks.Players)); return; }
             this.services.adminFlow.transition(adminId, 'waiting_player_merge_confirmation', { targetPlayerId: player.id });
-            await this.services.adminUi.show(ctx, ['🔗 Попередній перегляд', '', `Джерело: ${source.displayName}`, `Ціль: ${player.displayName}`, '', 'Telegram-привʼязка, aliases та реєстрації будуть перенесені. Джерело деактивується лише після успішного перенесення.'].join('\n'), createMergePreviewKeyboard(source.id, player.id));
+            await this.services.adminUi.show(ctx, ['🔗 Попередній перегляд', '', `Джерело:\n${renderPlayerIdentity(source)}`, `Ціль:\n${renderPlayerIdentity(player)}`, '', 'Telegram-привʼязка, aliases та реєстрації будуть перенесені. Джерело деактивується лише після успішного перенесення.'].join('\n'), createMergePreviewKeyboard(source.id, player.id));
             return;
         }
         this.services.adminFlow.reset(adminId);

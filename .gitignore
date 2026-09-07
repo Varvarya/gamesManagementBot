@@ -30,3 +30,8 @@ yarn-error.log*
 !src/domain/trainings/registration-review.service.test.ts
 !src/domain/trainings/scheduled-training-publication.service.test.ts
 !src/domain/trainings/training-publisher.service.test.ts
+
+!src/bot/admin/player-identity.test.ts
+!src/domain/telegram-import/telegram-player-phone.test.ts
+!src/domain/players/player-legacy.test.ts
+!src/domain/players/player-data.test.ts
