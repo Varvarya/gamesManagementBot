@@ -4,6 +4,7 @@ import { nowIso } from '../../utils/date';
 import { RepositoriesContext } from '../../app/repositories.context';
 import { logger } from '../../utils/logger';
 import { createClubSlug } from '../../storage/clubSlug';
+import { ParticipantEntry } from '../trainings/training.types';
 
 export class PlayerService {
     private mutationQueue: Promise<void> = Promise.resolve();
@@ -138,6 +139,10 @@ export class PlayerService {
                 isActive: true, source: 'telegram_guest', createdAt: now, updatedAt: now,
             });
         });
+    }
+
+    async getDisplayName(playerId: string): Promise<string | undefined> {
+        return (await this.repositories.players.findById(playerId))?.displayName;
     }
 
     private normalizeName(value: string): string {
@@ -465,39 +470,37 @@ export class PlayerService {
             const trainings = await this.repositories.trainings.list();
 
             for (const training of trainings) {
-                const sourceEntry = [...training.participants, ...training.waitlist].find((entry) => entry.playerId === sourceId);
-                const targetEntry = [...training.participants, ...training.waitlist].find((entry) => entry.playerId === targetId);
-                if (sourceEntry && targetEntry && sourceEntry.status !== targetEntry.status) {
-                    throw new Error(`Не вдалося автоматично обʼєднати записи у тренуванні ${training.title}: один запис основний, інший у листі очікування.`);
-                }
-            }
+                const isMerged = (entry: ParticipantEntry) => entry.playerId === sourceId || entry.playerId === targetId;
+                const entries = [...training.participants, ...training.waitlist].filter(isMerged);
+                if (!entries.some((entry) => entry.playerId === sourceId)) continue;
 
-            for (const training of trainings) {
-                const sourceMain = training.participants.find((x) => x.playerId === sourceId);
-                const sourceWait = training.waitlist.find((x) => x.playerId === sourceId);
-                const targetMain = training.participants.find((x) => x.playerId === targetId);
-                const targetWait = training.waitlist.find((x) => x.playerId === targetId);
-                if (!sourceMain && !sourceWait) continue;
+                // A registration may be split into an active and a waiting part, so every entry moves.
+                const targetEntry = entries.find((entry) => entry.playerId === targetId);
+                const activeEntry = training.participants.find((entry) => entry === targetEntry) ?? training.participants.find(isMerged);
+                const sameOwner = entries.every((entry) => entry.registeredByTelegramUserId === entries[0].registeredByTelegramUserId);
+                for (const entry of entries) {
+                    entry.playerId = targetId;
+                    entry.telegramUserId = target.telegramUserId ?? source.telegramUserId;
+                    entry.updatedAt = nowIso();
+                    if (!targetEntry) continue;
+                    entry.source = targetEntry.source;
+                    if (!sameOwner) entry.registeredByTelegramUserId = undefined;
+                }
+                if (!targetEntry) continue;
 
-                training.participants = training.participants.filter((x) => x.playerId !== sourceId && x.playerId !== targetId);
-                training.waitlist = training.waitlist.filter((x) => x.playerId !== sourceId && x.playerId !== targetId);
-                const targetEntry = targetMain ?? targetWait;
-                const sourceEntry = sourceMain ?? sourceWait!;
-                const chosen = targetEntry ?? sourceEntry;
-                if (targetEntry) {
-                    chosen.places += sourceEntry.places;
-                    if (chosen.registeredByTelegramUserId !== sourceEntry.registeredByTelegramUserId) chosen.registeredByTelegramUserId = undefined;
-                }
-                chosen.playerId = targetId;
-                chosen.telegramUserId = target.telegramUserId ?? source.telegramUserId;
-                chosen.updatedAt = nowIso();
-                if (targetMain || sourceMain) {
-                    chosen.status = 'active';
-                    training.participants.push(chosen);
-                } else {
-                    chosen.status = 'waiting';
-                    training.waitlist.push(chosen);
-                }
+                // Both profiles were registered: join the active places, and queue neighbours only,
+                // so that nobody waiting in between is overtaken.
+                training.participants = training.participants.filter((entry) => {
+                    if (!isMerged(entry) || entry === activeEntry) return true;
+                    activeEntry!.places += entry.places;
+                    return false;
+                });
+                training.waitlist = training.waitlist.reduce<ParticipantEntry[]>((queue, entry) => {
+                    const previous = queue.at(-1);
+                    if (previous && isMerged(previous) && isMerged(entry)) previous.places += entry.places;
+                    else queue.push(entry);
+                    return queue;
+                }, []);
             }
 
             await this.repositories.trainings.saveAll(trainings);

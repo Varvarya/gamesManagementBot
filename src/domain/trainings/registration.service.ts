@@ -11,6 +11,8 @@ export type RegistrationActionInput = {
     telegramUser: TelegramUserInput;
     chatId: number;
     replyToMessageId?: number;
+    /** Training to which the replied-to registration command was applied, when that is known. */
+    repliedCommandTrainingId?: string;
     places: number;
     playerName?: string;
     date?: string;
@@ -22,7 +24,7 @@ export type RegistrationResolution =
     | { kind: 'ready'; training: Training }
     | { kind: 'select'; trainings: Training[] }
     | { kind: 'suspicious'; trainings: Training[]; suggestedTraining?: Training; reason: 'TIME_NEAR_MATCH' | 'MULTIPLE_NEAR_MATCHES' }
-    | { kind: 'none'; reason: 'NO_APPLICABLE_TRAINING' | 'NO_OPEN_TRAINING' | 'NO_REMOVABLE_REGISTRATION' };
+    | { kind: 'none'; reason: 'NO_APPLICABLE_TRAINING' | 'NO_OPEN_TRAINING' | 'NO_REMOVABLE_REGISTRATION' | 'TRAINING_NO_LONGER_OPEN'; guestNames?: string[] };
 
 export class RegistrationService {
     constructor(
@@ -41,17 +43,26 @@ export class RegistrationService {
 
     async resolveCommand(input: ExecuteRegistrationCommandInput): Promise<RegistrationResolution> {
         if (input.replyToMessageId) {
-            const replied = await this.trainings.findByMessageId(input.chatId, input.replyToMessageId);
-            if (replied && this.trainings.isRelevantOpen(replied, input.chatId)) {
+            const announced = await this.trainings.findByMessageId(input.chatId, input.replyToMessageId);
+            const trainingId = announced?.id ?? input.repliedCommandTrainingId;
+            // The reply names its training. If that one is unavailable, never fall through to another.
+            if (trainingId) {
+                const replied = announced ?? await this.trainings.getRequired(trainingId).catch(() => undefined);
+                if (!replied || !this.trainings.isRelevantOpen(replied, input.chatId)) return { kind: 'none', reason: 'TRAINING_NO_LONGER_OPEN' };
                 if (this.rejectExplicitTimeMismatch(replied, input)) return { kind: 'none', reason: 'NO_APPLICABLE_TRAINING' };
                 return { kind: 'ready', training: replied };
             }
-            return { kind: 'none', reason: 'NO_APPLICABLE_TRAINING' };
         }
-        let candidates = await this.trainings.listRelevantOpenByChatId(input.chatId);
-        if (!candidates.length) return { kind: 'none', reason: 'NO_APPLICABLE_TRAINING' };
-        if (input.command.operation === 'remove') candidates = await this.filterRemovableCandidates(candidates, input);
-        if (!candidates.length) return { kind: 'none', reason: input.command.operation === 'remove' ? 'NO_REMOVABLE_REGISTRATION' : 'NO_APPLICABLE_TRAINING' };
+        const open = await this.trainings.listRelevantOpenByChatId(input.chatId);
+        if (!open.length) return { kind: 'none', reason: 'NO_OPEN_TRAINING' };
+        let candidates = open;
+        if (input.command.operation === 'remove') {
+            candidates = await this.filterRemovableCandidates(open, input);
+            if (!candidates.length) {
+                const guestNames = input.command.targetType === 'self' ? await this.ownedGuestNames(open, input.telegramUser.id) : [];
+                return { kind: 'none', reason: 'NO_REMOVABLE_REGISTRATION', guestNames };
+            }
+        }
         const hint = input.command.trainingHint;
         if (candidates.length === 1 && !hasConflictingConcreteDate(candidates[0], hint)) {
             if (this.rejectExplicitTimeMismatch(candidates[0], input)) return { kind: 'none', reason: 'NO_APPLICABLE_TRAINING' };
@@ -101,9 +112,15 @@ export class RegistrationService {
         }
 
         if (command.targetType === 'self') {
-            const player = await this.players.findByTelegramId(owner);
-            if (!player) throw new Error('SELF_NOT_REGISTERED');
-            return [await this.participants.removeOwnedSelf({ trainingId: training.id, playerId: player.id, registeredByTelegramUserId: owner, places: command.count })];
+            try {
+                const player = await this.players.findByTelegramId(owner);
+                if (!player) throw new Error('SELF_NOT_REGISTERED');
+                return [await this.participants.removeOwnedSelf({ trainingId: training.id, playerId: player.id, registeredByTelegramUserId: owner, places: command.count })];
+            } catch (error) {
+                if (!(error instanceof Error) || error.message !== 'SELF_NOT_REGISTERED') throw error;
+                const guestNames = await this.ownedGuestNames([training], owner);
+                throw guestNames.length ? new Error(`SELF_NOT_REGISTERED:${guestNames.join(', ')}`) : error;
+            }
         }
         const players = [];
         for (const name of command.targetNames) {
@@ -136,6 +153,16 @@ export class RegistrationService {
             reason: 'explicit_time_mismatch',
         });
         return true;
+    }
+
+    /** Current names of the players this user registered by name, to suggest the "-1 Name" form. */
+    private async ownedGuestNames(trainings: Training[], owner: number): Promise<string[]> {
+        const names = new Set<string>();
+        for (const entry of trainings.flatMap((training) => [...training.participants, ...training.waitlist])) {
+            if (entry.source !== 'telegram_guest' || entry.registeredByTelegramUserId !== owner) continue;
+            names.add(await this.players.getDisplayName(entry.playerId) ?? entry.displayName);
+        }
+        return [...names];
     }
 
     private async filterRemovableCandidates(candidates: Training[], input: ExecuteRegistrationCommandInput): Promise<Training[]> {

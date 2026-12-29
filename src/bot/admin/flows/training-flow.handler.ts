@@ -156,9 +156,11 @@ export class TrainingFlowHandler {
 
         if (callback.startsWith(AdminCallbacks.TrainingRemovePlacesPrefix)) {
             const data = this.services.adminFlow.getData(adminId); if (!data.trainingId || !data.playerId) throw new Error('Дані вибору вже неактуальні.');
-            const training = await this.services.trainings.getRequired(data.trainingId); const entry = [...training.participants, ...training.waitlist].find((item) => item.playerId === data.playerId); if (!entry) throw new Error('Гравця вже немає у списку.');
-            const raw = callback.slice(AdminCallbacks.TrainingRemovePlacesPrefix.length); const places = raw === 'all' ? entry.places : Number(raw);
-            await this.apply(training.id, entry.playerId, 'remove', places); await this.showCompleted(ctx, adminId, training.id); return;
+            const training = await this.services.trainings.getRequired(data.trainingId); if (!countPlayerPlaces(training, data.playerId)) throw new Error('Гравця вже немає у списку.');
+            const raw = callback.slice(AdminCallbacks.TrainingRemovePlacesPrefix.length);
+            if (raw === 'all') await this.services.trainingParticipants.removeParticipantCompletely({ trainingId: training.id, playerId: data.playerId, overrideState: true });
+            else await this.apply(training.id, data.playerId, 'remove', Number(raw));
+            await this.showCompleted(ctx, adminId, training.id); return;
         }
 
         if (
@@ -472,7 +474,7 @@ export class TrainingFlowHandler {
 
     private async askReservedPlaces(ctx: Context, adminId: number, trainingId: string, playerId: string, playerName: string, action: TrainingPlayerAction): Promise<void> {
         this.services.adminFlow.transition(adminId, 'waiting_training_reservation_places', { trainingId, playerId, reservationAction: action });
-        if (action === 'remove') { const training = await this.services.trainings.getRequired(trainingId); const entry = [...training.participants, ...training.waitlist].find((item) => item.playerId === playerId); if (!entry) throw new Error('Гравця вже немає у списку.'); await this.services.adminUi.show(ctx, `${playerName}\n${entry.places} ${entry.places === 1 ? 'місце' : 'місця'}\n\nСкільки зняти?`, createTrainingRemovePlacesKeyboard(trainingId, entry.places)); return; }
+        if (action === 'remove') { const training = await this.services.trainings.getRequired(trainingId); const places = countPlayerPlaces(training, playerId); if (!places) throw new Error('Гравця вже немає у списку.'); await this.services.adminUi.show(ctx, `${playerName}\n${places} ${places === 1 ? 'місце' : 'місця'}\n\nСкільки зняти?`, createTrainingRemovePlacesKeyboard(trainingId, places)); return; }
         await this.services.adminUi.show(ctx, `➕ ${playerName}\n\nСкільки місць зарезервувати? Надішліть число від 1 до 4.`, createFlowNavigationKeyboard(`${AdminCallbacks.TrainingPrefix}${trainingId}`, AdminCallbacks.ActiveTrainings));
     }
 
@@ -591,6 +593,11 @@ export class TrainingFlowHandler {
             truncated: isTrainingParticipantListTruncated(training),
         };
     }
+}
+
+/** A player's registration may be split between the main list and the queue. */
+function countPlayerPlaces(training: Training, playerId: string): number {
+    return [...training.participants, ...training.waitlist].filter((entry) => entry.playerId === playerId).reduce((sum, entry) => sum + entry.places, 0);
 }
 
 function parseAdminDate(value: string): string { const iso = value.match(/^\d{4}-\d{2}-\d{2}$/) ? value : (() => { const match = value.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/); return match ? `${match[3]}-${match[2].padStart(2, '0')}-${match[1].padStart(2, '0')}` : ''; })(); if (!iso || Number.isNaN(Date.parse(`${iso}T00:00:00Z`))) throw new Error('Некоректна дата.'); return iso; }

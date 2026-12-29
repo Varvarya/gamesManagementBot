@@ -37,6 +37,23 @@ export class ProcessedRegistrationMessageStore {
         return (await this.readPruned()).some((item) => item.chatId === chatId && item.messageId === messageId);
     }
 
+    /** The live decision about a message; without a trainingId it was not applied to any known training. */
+    async find(chatId: number, messageId: number): Promise<ProcessedRegistrationMessage | undefined> {
+        return (await this.readPruned()).find((item) => item.chatId === chatId && item.messageId === messageId);
+    }
+
+    /** Records the training that the user picked in the selector for an ambiguous command. */
+    async assignTraining(chatId: number, messageId: number, trainingId: string): Promise<void> {
+        await this.serial(async () => {
+            const values = await this.readPruned();
+            const marker = values.find((item) => item.chatId === chatId && item.messageId === messageId);
+            if (!marker) return;
+            marker.trainingId = trainingId;
+            marker.status = 'processed';
+            await this.storage.write(this.storageKey, values);
+        });
+    }
+
     private async readPruned(): Promise<ProcessedRegistrationMessage[]> {
         const values = await this.storage.read<ProcessedRegistrationMessage[]>(this.storageKey, []);
         const cutoff = Date.now() - this.retentionMs;

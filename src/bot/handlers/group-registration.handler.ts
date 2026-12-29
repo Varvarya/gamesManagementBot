@@ -95,6 +95,7 @@ export class GroupRegistrationHandler {
                     .username,
             },
                 chatId: message.chat.id, replyToMessageId,
+                repliedCommandTrainingId: replyToMessageId === undefined ? undefined : (await this.processed?.find(message.chat.id, replyToMessageId))?.trainingId,
                 date: command.date, startTime: command.startTime, command,
             };
             const execute = async () => {
@@ -120,15 +121,17 @@ export class GroupRegistrationHandler {
             if (processed.duplicate) return;
             const resolution = processed.value;
             if (resolution.kind === 'none') {
-                if (resolution.reason === 'NO_APPLICABLE_TRAINING' || resolution.reason === 'NO_OPEN_TRAINING') {
-                    logger.info('registration_command.ignored', { reason: 'no_applicable_training', chatId: message.chat.id, telegramUserId: message.from.id, messageId: message.message_id });
+                // NO_REMOVABLE_REGISTRATION on a reply means it answered ordinary chat, not an announcement.
+                const silent = resolution.reason !== 'NO_REMOVABLE_REGISTRATION' || replyToMessageId !== undefined;
+                if (silent && !isExplicitRemoval(command, message.text)) {
+                    logger.info('registration_command.ignored', { reason: resolution.reason.toLowerCase(), chatId: message.chat.id, telegramUserId: message.from.id, messageId: message.message_id });
                     return;
                 }
-                throw new Error(resolution.reason);
+                throw new Error(resolution.guestNames?.length ? `${resolution.reason}:${resolution.guestNames.join(', ')}` : resolution.reason);
             }
             if (resolution.kind === 'suspicious') return;
             if (resolution.kind === 'select') {
-                await this.showTrainingSelector(ctx, input, resolution.trainings);
+                await this.showTrainingSelector(ctx, input, resolution.trainings, message.message_id);
                 return;
             }
             await this.publisher.refreshMessage(resolution.training.id);
@@ -176,6 +179,7 @@ export class GroupRegistrationHandler {
             const input = { telegramUser: pending.telegramUser, chatId: pending.chatId, command: pending.command };
             const results = await this.registrationLock.run(pending.trainingId, () => this.services.registration.executeCommandAgainstTraining(input, pending.trainingId));
             const training = results[0]?.training;
+            if (training && pending.sourceMessageId !== undefined) await this.rememberSelection(pending.chatId, pending.sourceMessageId, training.id);
             if (training) await this.publisher.refreshMessage(training.id);
             this.selections.complete(pending.requestId);
             await ctx.answerCbQuery();
@@ -187,14 +191,21 @@ export class GroupRegistrationHandler {
         }
     }
 
+    private async rememberSelection(chatId: number, messageId: number, trainingId: string): Promise<void> {
+        try { await this.processed?.assignTraining(chatId, messageId, trainingId); }
+        catch (error) { logger.warn('registration.selection_not_recorded', { chatId, messageId, trainingId, error }); }
+    }
+
     private async showTrainingSelector(
         ctx: Context,
         input: { telegramUser: { id: number; first_name?: string; username?: string }; chatId: number; command: RegistrationCommand },
         trainings: Training[],
+        sourceMessageId: number,
     ): Promise<void> {
         const pending = this.selections.create({
             clubId: this.services.repositories.clubId,
             chatId: input.chatId,
+            sourceMessageId,
             telegramUser: input.telegramUser,
             command: input.command,
             candidateTrainingIds: trainings.map((training) => training.id),
@@ -228,6 +239,8 @@ export class GroupRegistrationHandler {
 
         if (error instanceof RegistrationCommandParseError) return error.message;
         if (message.includes('MAX_REGISTRATION_PLACES')) return 'Максимум 4 місця на один запис.';
+        const guests = message.match(/^(?:SELF_NOT_REGISTERED|NO_REMOVABLE_REGISTRATION):(.+)$/u)?.[1].split(', ');
+        if (guests) return `Вашого власного запису немає. Щоб зняти доданого гравця, надішліть ${guests.map((name) => `«-1 ${name}»`).join(' або ')}.`;
         if (message.includes('SELF_NOT_REGISTERED')) return 'Ви не записані на це тренування.';
         if (message.includes('NAMED_NOT_OWNED')) {
             const name = message.split(':')[1];
@@ -247,6 +260,7 @@ export class GroupRegistrationHandler {
         }
 
         if (
+            message.includes('NO_APPLICABLE_TRAINING') ||
             message.includes(
                 'not found',
             ) ||
@@ -263,9 +277,15 @@ export class GroupRegistrationHandler {
     private isUserFacingError(error: unknown): boolean {
         if (error instanceof RegistrationCommandParseError) return true;
         const message = error instanceof Error ? error.message : '';
-        return ['MAX_REGISTRATION_PLACES', 'SELF_NOT_REGISTERED', 'NAMED_NOT_OWNED', 'AMBIGUOUS_PLAYER_NAME', 'NO_REMOVABLE_REGISTRATION', 'TRAINING_NO_LONGER_OPEN', 'not open'].some((code) => message.includes(code));
+        return ['MAX_REGISTRATION_PLACES', 'SELF_NOT_REGISTERED', 'NAMED_NOT_OWNED', 'AMBIGUOUS_PLAYER_NAME', 'NO_REMOVABLE_REGISTRATION', 'NO_APPLICABLE_TRAINING', 'NO_OPEN_TRAINING', 'TRAINING_NO_LONGER_OPEN', 'not open'].some((code) => message.includes(code));
     }
 
+}
+
+/** A cancellation the sender clearly meant, unlike chat text that merely contains a minus ("на вулиці -3 градуси"). */
+function isExplicitRemoval(command: RegistrationCommand, text: string): boolean {
+    return command.operation === 'remove'
+        && (command.targetType === 'self' || /^-\s*\d/u.test(registrationCommandParser.normalize(text)));
 }
 
 export function parseRegistrationCommand(text: string): RegistrationCommand | undefined {

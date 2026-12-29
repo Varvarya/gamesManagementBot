@@ -9,6 +9,7 @@ export type PendingRegistrationSelection = {
     token: string;
     clubId: string;
     chatId: number;
+    sourceMessageId?: number;
     telegramUser: { id: number; first_name?: string; username?: string };
     command: RegistrationCommand;
     candidateTrainingIds: string[];

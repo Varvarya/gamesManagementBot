@@ -24,9 +24,9 @@ export class RegistrationRecoveryService {
         private readonly services: ServicesContext,
         private readonly publisher: TrainingPublisherService,
         private readonly connections: Pick<TelegramUserConnectionManager, 'readRecentMessages'>,
-        // Retained for live/recovery persistence compatibility. Full reconciliation
-        // deliberately does not use processed flags as a replay filter.
-        private readonly _processed: ProcessedRegistrationMessageStore,
+        // Applied commands are always replayed; the store only tells which training
+        // the live bot chose, so that replay cannot pick a different one.
+        private readonly processed: ProcessedRegistrationMessageStore,
         private readonly reviews?: RegistrationReviewService,
         private readonly historyLimit = 500,
         private readonly lock = new TrainingRegistrationLock(),
@@ -96,13 +96,24 @@ export class RegistrationRecoveryService {
 
             const baseline = clone(current);
             baseline.participants = baseline.participants.filter(isBaseline);
-            baseline.waitlist = baseline.waitlist.filter(isBaseline);
+            // Waiting admin entries rejoin the queue at the moment they were created;
+            // otherwise replayed registrations would find them already ahead.
+            const waitingBaseline = baseline.waitlist.filter(isBaseline);
+            baseline.waitlist = [];
+            const known = (await this.services.repositories.trainings.list()).map(clone);
             const allOpen = (await this.services.trainings.listRelevantOpenByChatId(current.chatId)).map(clone);
             const state = new Map(allOpen.map((item) => [item.id, item]));
             state.set(baseline.id, baseline);
-            const memory = new MemoryTrainingService(state);
+            const memory = new MemoryTrainingService(state, known);
             const participantService = new TrainingParticipantsService(memory as unknown as TrainingService);
             const registration = new RegistrationService(this.services.players, memory as unknown as TrainingService, participantService, async () => (await this.services.repositories.settings.get()).timezone);
+            const requeueBaseline = async (until?: Date): Promise<void> => {
+                while (waitingBaseline.length && (!until || Date.parse(waitingBaseline[0].createdAt) <= until.getTime())) {
+                    baseline.waitlist.push(waitingBaseline.shift()!);
+                    await participantService.promoteWaiting(current.id);
+                }
+            };
+            const replayedTrainingIds = new Map<number, string>();
             let commandsParsed = 0; let commandsApplied = 0; let commandsRejected = 0; let pendingReviews = 0;
 
             for (const message of messages) {
@@ -112,8 +123,11 @@ export class RegistrationRecoveryService {
                 if (!command) continue;
                 commandsParsed++;
                 if (explicitRegistrationTimeMismatch(current, command)) commandsRejected++;
-                const input = { telegramUser: message.telegramUser, chatId: current.chatId, replyToMessageId: message.replyToMessageId, command };
+                const repliedCommandTrainingId = message.replyToMessageId === undefined ? undefined
+                    : replayedTrainingIds.get(message.replyToMessageId) ?? (await this.processed.find(current.chatId, message.replyToMessageId))?.trainingId;
+                const input = { telegramUser: message.telegramUser, chatId: current.chatId, replyToMessageId: message.replyToMessageId, repliedCommandTrainingId, command };
                 try {
+                    await requeueBaseline(message.date);
                     const existingReview = await this.reviews?.findBySource(this.clubId, current.chatId, message.messageId);
                     if (existingReview) {
                         if (existingReview.status === 'resolved' && existingReview.resolution === 'accepted' && existingReview.resolvedTrainingId === current.id) {
@@ -122,8 +136,17 @@ export class RegistrationRecoveryService {
                         } else if (existingReview.status === 'pending') pendingReviews++;
                         continue;
                     }
-                    const resolution = await registration.resolveCommand(input);
+                    const live = await this.processed.find(current.chatId, message.messageId);
+                    if (live && live.trainingId !== current.id) {
+                        // Applied elsewhere, left without a selector choice, or ignored by the live bot.
+                        if (live.status === 'pending_ambiguity') pendingReviews++;
+                        continue;
+                    }
+                    const resolution = live
+                        ? { kind: 'ready' as const, training: await memory.getRequired(current.id) }
+                        : await registration.resolveCommand(input);
                     if (resolution.kind === 'ready') {
+                        replayedTrainingIds.set(message.messageId, resolution.training.id);
                         if (resolution.training.id === current.id) {
                             const mutations = await registration.executeCommandAgainstTraining(input, current.id);
                             if (mutations.length) commandsApplied++;
@@ -142,6 +165,7 @@ export class RegistrationRecoveryService {
                 }
             }
 
+            await requeueBaseline();
             const rebuilt = await memory.getRequired(current.id);
             const changed = !sameRegistrationState(current, rebuilt);
             if (changed) {
@@ -165,12 +189,13 @@ export class RegistrationRecoveryService {
 }
 
 class MemoryTrainingService {
-    constructor(private readonly state: Map<string, Training>) {}
-    async getRequired(id: string): Promise<Training> { const value = this.state.get(id); if (!value) throw new Error(`Training ${id} not found`); return value; }
+    /** `known` holds every stored training, so a reply to a closed one is recognised but never applied. */
+    constructor(private readonly state: Map<string, Training>, private readonly known: Training[]) {}
+    async getRequired(id: string): Promise<Training> { const value = this.state.get(id) ?? this.known.find((item) => item.id === id); if (!value) throw new Error(`Training ${id} not found`); return value; }
     async save(training: Training): Promise<Training> { this.state.set(training.id, training); return training; }
-    async findByMessageId(chatId: number, messageId: number): Promise<Training | undefined> { return [...this.state.values()].find((item) => item.chatId === chatId && item.messageId === messageId); }
+    async findByMessageId(chatId: number, messageId: number): Promise<Training | undefined> { return [...this.state.values(), ...this.known].find((item) => item.chatId === chatId && item.messageId === messageId); }
     async listRelevantOpenByChatId(chatId: number): Promise<Training[]> { return [...this.state.values()].filter((item) => this.isRelevantOpen(item, chatId)); }
-    isRelevantOpen(training: Training, chatId: number): boolean { return training.chatId === chatId && training.status === 'open' && training.messageId !== undefined; }
+    isRelevantOpen(training: Training, chatId: number): boolean { return this.state.has(training.id) && training.chatId === chatId && training.status === 'open' && training.messageId !== undefined; }
 }
 
 function isBaseline(entry: ParticipantEntry): boolean { return entry.source === 'admin'; }

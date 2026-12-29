@@ -346,7 +346,7 @@ export class PlayerFlowHandler {
                 if (result.outcome === 'not_registered') throw new Error('Гравець не зареєстрований');
                 await this.publisher.refreshMessage(trainingId);
                 this.finishPlayerFlow(adminId);
-                const message = action === 'add' ? (result.outcome === 'waitlisted' ? 'Гравця додано до листа очікування' : 'Гравця додано до основного списку') : (result.outcome === 'decremented' ? 'Бронювання зменшено' : 'Гравця видалено з тренування');
+                const message = action === 'add' ? (result.outcome === 'waitlisted' ? 'Гравця додано до листа очікування' : result.outcome === 'partially_waitlisted' ? 'Частину місць додано до основного списку, решту — до листа очікування' : 'Гравця додано до основного списку') : (result.outcome === 'decremented' ? 'Бронювання зменшено' : 'Гравця видалено з тренування');
                 await this.services.adminUi.replaceWithSuccess(ctx, message, createPlayerKeyboard(player));
             } catch (error) {
                 await this.services.adminUi.replaceWithError(ctx, `${error instanceof Error ? error.message : 'Не вдалося додати гравця'}\n\nНадішліть число від 1 до 4.`, createFlowNavigationKeyboard(`${AdminCallbacks.PlayerPrefix}${data.playerId}`, AdminCallbacks.Players));

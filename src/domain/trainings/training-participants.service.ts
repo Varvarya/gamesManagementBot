@@ -18,7 +18,7 @@ type AddInput = {
 
 export type ParticipantMutation = {
     training: Training;
-    outcome: 'registered' | 'waitlisted' | 'decremented' | 'removed' | 'not_registered';
+    outcome: 'registered' | 'partially_waitlisted' | 'waitlisted' | 'decremented' | 'removed' | 'not_registered';
     promotedPlayerIds: string[];
 };
 
@@ -47,44 +47,36 @@ export class TrainingParticipantsService {
                 if (input.registeredByTelegramUserId === undefined && this.findParticipant(training, input.playerId)) {
                     throw new Error('Player is already registered');
                 }
+                const owned = this.ownedEntries(training, input.playerId, input.registeredByTelegramUserId);
+                const counted = new Set(owned);
                 if (input.source === 'telegram_self' && input.registeredByTelegramUserId !== undefined) {
-                    const ownedPlaces = this.ownedSelfEntries(training, input.playerId, input.registeredByTelegramUserId)
-                        .reduce((sum, entry) => sum + entry.places, 0);
-                    if (ownedPlaces + input.places > 4) throw new Error('MAX_REGISTRATION_PLACES');
+                    for (const entry of this.ownedSelfEntries(training, input.playerId, input.registeredByTelegramUserId)) counted.add(entry);
                 }
-                const existing = this.findOwnedParticipant(training, input.playerId, input.registeredByTelegramUserId);
-            if (existing) {
-                if (input.source !== 'telegram_self' && existing.places + input.places > 4) throw new Error('MAX_REGISTRATION_PLACES');
-                const wasActive = existing.status === 'active';
-                if (wasActive && this.countFreePlaces(training) < input.places) {
-                    training.participants = training.participants.filter((entry) => entry.id !== existing.id);
-                    existing.status = 'waiting';
-                    training.waitlist.push(existing);
-                }
-                existing.places += input.places;
-                existing.updatedAt = nowIso();
-                outcomes.push({ training, outcome: existing.status === 'active' ? 'registered' : 'waitlisted', promotedPlayerIds: wasActive && existing.status === 'waiting' ? this.promoteWaitlist(training) : [] });
-                continue;
-            }
-            const participant: ParticipantEntry = {
-                id: createId('participant'),
-                playerId: input.playerId,
-                displayName: input.displayName.trim(),
-                telegramUserId: input.telegramUserId,
-                registeredByTelegramUserId: input.registeredByTelegramUserId,
-                places: input.places,
-                source: input.source,
-                status: this.countFreePlaces(training) >= input.places ? 'active' : 'waiting',
-                createdAt: nowIso(),
-                updatedAt: nowIso(),
-            };
-            if (participant.status === 'active') training.participants.push(participant);
-            else training.waitlist.push(participant);
-            outcomes.push({
-                training,
-                outcome: participant.status === 'active' ? 'registered' : 'waitlisted',
-                promotedPlayerIds: [],
-            });
+                if (countPlaces([...counted]) + input.places > 4) throw new Error('MAX_REGISTRATION_PLACES');
+
+                // Settle the existing queue first, then let the new places join its end:
+                // whatever is still free afterwards can only belong to this input.
+                const promotedPlayerIds = this.promoteWaitlist(training);
+                const activeBefore = this.countActivePlaces(training);
+                this.enqueue(training, {
+                    id: createId('participant'),
+                    playerId: input.playerId,
+                    displayName: input.displayName.trim(),
+                    telegramUserId: input.telegramUserId,
+                    registeredByTelegramUserId: input.registeredByTelegramUserId,
+                    places: input.places,
+                    source: owned[0]?.source ?? input.source,
+                    status: 'waiting',
+                    createdAt: nowIso(),
+                    updatedAt: nowIso(),
+                });
+                this.promoteWaitlist(training);
+                const activated = this.countActivePlaces(training) - activeBefore;
+                outcomes.push({
+                    training,
+                    outcome: activated === input.places ? 'registered' : activated > 0 ? 'partially_waitlisted' : 'waitlisted',
+                    promotedPlayerIds,
+                });
             }
             const saved = await this.trainings.save(training);
             for (const input of inputs) logger.info('registration.added', { trainingId: saved.id, playerId: input.playerId, registeredByTelegramUserId: input.registeredByTelegramUserId, source: input.source });
@@ -108,24 +100,14 @@ export class TrainingParticipantsService {
         return this.serialize(input.trainingId, async () => {
             const training = await this.trainings.getRequired(input.trainingId);
             this.ensureTrainingIsOpen(training, input.overrideState);
-            const participant = this.findParticipant(training, input.playerId);
-            if (!participant) return { training, outcome: 'not_registered', promotedPlayerIds: [] };
+            const entries = this.playerEntries(training, input.playerId);
+            if (!entries.length) return { training, outcome: 'not_registered', promotedPlayerIds: [] };
 
-            const wasActive = participant.status === 'active';
-            let outcome: ParticipantMutation['outcome'];
-            if (participant.places > requestedPlacesToRemove) {
-                participant.places -= requestedPlacesToRemove;
-                participant.updatedAt = nowIso();
-                outcome = 'decremented';
-            } else {
-                training.participants = training.participants.filter((entry) => entry.playerId !== input.playerId);
-                training.waitlist = training.waitlist.filter((entry) => entry.playerId !== input.playerId);
-                outcome = 'removed';
-            }
-
-            const promotedPlayerIds = wasActive ? this.promoteWaitlist(training) : [];
+            const remainingPlaces = countPlaces(entries) - this.takePlaces(training, entries, requestedPlacesToRemove);
+            const outcome: ParticipantMutation['outcome'] = remainingPlaces > 0 ? 'decremented' : 'removed';
+            const promotedPlayerIds = this.promoteWaitlist(training);
             const saved = await this.trainings.save(training);
-            logger.info('registration.removed', { trainingId: saved.id, playerId: input.playerId, outcome, remainingPlaces: outcome === 'decremented' ? participant.places : 0, promotedPlayerIds });
+            logger.info('registration.removed', { trainingId: saved.id, playerId: input.playerId, outcome, remainingPlaces, promotedPlayerIds });
             return {
                 training: saved,
                 outcome,
@@ -142,25 +124,10 @@ export class TrainingParticipantsService {
             const owned = this.ownedSelfEntries(training, input.playerId, input.registeredByTelegramUserId);
             if (!owned.length) throw new Error('SELF_NOT_REGISTERED');
 
-            let remaining = input.places;
-            let removedPlaces = 0;
-            let freedActive = false;
             // Cancelling queue reservations first is deterministic and avoids
             // promoting a place that the same owner immediately removes.
-            for (const entry of owned) {
-                if (remaining === 0) break;
-                const decrement = Math.min(entry.places, remaining);
-                entry.places -= decrement;
-                remaining -= decrement;
-                removedPlaces += decrement;
-                freedActive ||= entry.status === 'active' && decrement > 0;
-                if (entry.places === 0) {
-                    training.participants = training.participants.filter((item) => item.id !== entry.id);
-                    training.waitlist = training.waitlist.filter((item) => item.id !== entry.id);
-                } else entry.updatedAt = nowIso();
-            }
-
-            const promotedPlayerIds = freedActive ? this.promoteWaitlist(training) : [];
+            const removedPlaces = this.takePlaces(training, owned, input.places);
+            const promotedPlayerIds = this.promoteWaitlist(training);
             const saved = await this.trainings.save(training);
             const remainingPlaces = this.ownedSelfEntries(saved, input.playerId, input.registeredByTelegramUserId).reduce((sum, entry) => sum + entry.places, 0);
             const outcome: ParticipantMutation['outcome'] = remainingPlaces > 0 ? 'decremented' : 'removed';
@@ -170,7 +137,7 @@ export class TrainingParticipantsService {
     }
 
     async removeOwnedNamed(input: { trainingId: string; playerIds: string[]; registeredByTelegramUserId: number; placesPerEntry: number }): Promise<ParticipantMutation[]> {
-        return this.removeOwnedEntries(input.trainingId, input.playerIds.map((playerId) => ({ playerId, places: input.placesPerEntry })), input.registeredByTelegramUserId, false);
+        return this.removeOwnedEntries(input.trainingId, input.playerIds.map((playerId) => ({ playerId, places: input.placesPerEntry })), input.registeredByTelegramUserId);
     }
 
     async removeParticipantPlaces(input: { trainingId: string; playerId: string; places: number }): Promise<Training> {
@@ -182,18 +149,24 @@ export class TrainingParticipantsService {
         return this.serialize(input.trainingId, async () => {
             const training = await this.trainings.getRequired(input.trainingId);
             this.ensureTrainingIsOpen(training, input.overrideState);
-            const participant = this.findParticipant(training, input.playerId);
-            if (!participant) return training;
-            const wasActive = participant.status === 'active';
+            if (!this.findParticipant(training, input.playerId)) return training;
             training.participants = training.participants.filter((entry) => entry.playerId !== input.playerId);
             training.waitlist = training.waitlist.filter((entry) => entry.playerId !== input.playerId);
-            if (wasActive) this.promoteWaitlist(training);
+            this.promoteWaitlist(training);
             return this.trainings.save(training);
         });
     }
 
+    /** Fills free places from the queue without any other change. */
+    async promoteWaiting(trainingId: string): Promise<Training> {
+        return this.serialize(trainingId, async () => {
+            const training = await this.trainings.getRequired(trainingId);
+            return this.promoteWaitlist(training).length ? this.trainings.save(training) : training;
+        });
+    }
+
     countActivePlaces(training: Training): number {
-        return training.participants.reduce((sum, entry) => sum + entry.places, 0);
+        return countPlaces(training.participants);
     }
 
     countFreePlaces(training: Training): number {
@@ -204,8 +177,32 @@ export class TrainingParticipantsService {
         return [...training.participants, ...training.waitlist].find((entry) => entry.playerId === playerId);
     }
 
-    private findOwnedParticipant(training: Training, playerId: string, owner: number | undefined): ParticipantEntry | undefined {
-        return [...training.participants, ...training.waitlist].find((entry) => entry.playerId === playerId && entry.registeredByTelegramUserId === owner);
+    /** Every part of a player's registrations in cancellation order: end of the queue first, active places last. */
+    private playerEntries(training: Training, playerId: string): ParticipantEntry[] {
+        return [...[...training.waitlist].reverse(), ...[...training.participants].reverse()].filter((entry) => entry.playerId === playerId);
+    }
+
+    private ownedEntries(training: Training, playerId: string, owner: number | undefined): ParticipantEntry[] {
+        return this.playerEntries(training, playerId).filter((entry) => entry.registeredByTelegramUserId === owner);
+    }
+
+    /** Removes up to `places` from the given entries in order and drops the emptied ones. */
+    private takePlaces(training: Training, entries: ParticipantEntry[], places: number): number {
+        let remaining = places;
+        const emptied = new Set<ParticipantEntry>();
+        for (const entry of entries) {
+            if (remaining === 0) break;
+            const taken = Math.min(entry.places, remaining);
+            remaining -= taken;
+            if (taken === entry.places) emptied.add(entry);
+            else {
+                entry.places -= taken;
+                entry.updatedAt = nowIso();
+            }
+        }
+        training.participants = training.participants.filter((entry) => !emptied.has(entry));
+        training.waitlist = training.waitlist.filter((entry) => !emptied.has(entry));
+        return places - remaining;
     }
 
     private ownedSelfEntries(training: Training, playerId: string, owner: number): ParticipantEntry[] {
@@ -216,48 +213,56 @@ export class TrainingParticipantsService {
         return [...training.waitlist.filter(isOwnedSelf).sort(newestFirst), ...training.participants.filter(isOwnedSelf).sort(newestFirst)];
     }
 
-    private async removeOwnedEntries(trainingId: string, targets: Array<{ playerId: string; places: number }>, owner: number, self: boolean): Promise<ParticipantMutation[]> {
+    private async removeOwnedEntries(trainingId: string, targets: Array<{ playerId: string; places: number }>, owner: number): Promise<ParticipantMutation[]> {
         for (const target of targets) this.validatePlaces(target.places);
         return this.serialize(trainingId, async () => {
             const training = await this.trainings.getRequired(trainingId);
             this.ensureTrainingIsOpen(training);
-            const entries = targets.map((target) => ({ target, entry: this.findOwnedParticipant(training, target.playerId, owner) }));
-            if (entries.some(({ entry }) => !entry)) throw new Error(self ? 'SELF_NOT_REGISTERED' : 'NAMED_NOT_OWNED');
-            let freedActive = false;
-            const results: ParticipantMutation[] = [];
-            for (const { target, entry: value } of entries) {
-                const entry = value!;
-                const wasActive = entry.status === 'active';
-                if (entry.places > target.places) {
-                    entry.places -= target.places;
-                    entry.updatedAt = nowIso();
-                    results.push({ training, outcome: 'decremented', promotedPlayerIds: [] });
-                } else {
-                    training.participants = training.participants.filter((item) => item.id !== entry.id);
-                    training.waitlist = training.waitlist.filter((item) => item.id !== entry.id);
-                    results.push({ training, outcome: 'removed', promotedPlayerIds: [] });
-                }
-                freedActive ||= wasActive;
-            }
-            const promotedPlayerIds = freedActive ? this.promoteWaitlist(training) : [];
+            if (targets.some((target) => !this.ownedEntries(training, target.playerId, owner).length)) throw new Error('NAMED_NOT_OWNED');
+            const outcomes = targets.map((target): ParticipantMutation['outcome'] => {
+                this.takePlaces(training, this.ownedEntries(training, target.playerId, owner), target.places);
+                return this.ownedEntries(training, target.playerId, owner).length ? 'decremented' : 'removed';
+            });
+            const promotedPlayerIds = this.promoteWaitlist(training);
             const saved = await this.trainings.save(training);
-            return results.map((result) => ({ ...result, training: saved, promotedPlayerIds }));
+            return outcomes.map((outcome) => ({ training: saved, outcome, promotedPlayerIds }));
         });
     }
 
+    /** New places always join the end of the queue, so they never overtake anybody already waiting. */
+    private enqueue(training: Training, entry: ParticipantEntry): void {
+        const last = training.waitlist.at(-1);
+        if (last && isSameRegistration(last, entry)) {
+            last.places += entry.places;
+            last.updatedAt = entry.updatedAt;
+        } else training.waitlist.push(entry);
+    }
+
+    /**
+     * Fills free places strictly in queue order. An entry that does not fit is split:
+     * the remainder keeps its id and queue position, the promoted part joins the
+     * active entry of the same registration or becomes a new one.
+     */
     private promoteWaitlist(training: Training): string[] {
-        const promoted: string[] = [];
+        const promoted = new Set<string>();
         while (this.countFreePlaces(training) > 0 && training.waitlist.length > 0) {
-            const free = this.countFreePlaces(training);
-            const index = training.waitlist.findIndex((entry) => entry.places <= free);
-            if (index < 0) break;
-            const [next] = training.waitlist.splice(index, 1);
-            next.status = 'active';
-            next.updatedAt = nowIso();
-            training.participants.push(next);
-            promoted.push(next.playerId);
+            const next = training.waitlist[0];
+            const places = Math.min(next.places, this.countFreePlaces(training));
+            const whole = places === next.places;
+            const updatedAt = nowIso();
+            const active = training.participants.find((entry) => isSameRegistration(entry, next));
+            if (active) {
+                active.places += places;
+                active.updatedAt = updatedAt;
+            } else training.participants.push({ ...next, id: whole ? next.id : createId('participant'), places, status: 'active', updatedAt });
+            if (whole) training.waitlist.shift();
+            else {
+                next.places -= places;
+                next.updatedAt = updatedAt;
+            }
+            promoted.add(next.playerId);
         }
-        return promoted;
+        return [...promoted];
     }
 
     private ensureTrainingIsOpen(training: Training, override = false): void {
@@ -284,4 +289,12 @@ export class TrainingParticipantsService {
             if (this.queues.get(trainingId) === current) this.queues.delete(trainingId);
         }
     }
+}
+
+function countPlaces(entries: ParticipantEntry[]): number {
+    return entries.reduce((sum, entry) => sum + entry.places, 0);
+}
+
+function isSameRegistration(a: ParticipantEntry, b: ParticipantEntry): boolean {
+    return a.playerId === b.playerId && a.registeredByTelegramUserId === b.registeredByTelegramUserId && a.source === b.source;
 }
